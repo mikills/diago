@@ -368,7 +368,17 @@ func findMaintainabilitySignals(findings *[]ASTFinding, ctx astContext, fn *ast.
 type maintainabilityState struct {
 	lineCount int
 	returns   int
-	anonDepth int
+	// open holds the function literals around the current node.
+	open []*ast.FuncLit
+}
+
+// enter opens lit and returns its nesting depth.
+func (s *maintainabilityState) enter(lit *ast.FuncLit) int {
+	for len(s.open) > 0 && s.open[len(s.open)-1].End() <= lit.Pos() {
+		s.open = s.open[:len(s.open)-1]
+	}
+	s.open = append(s.open, lit)
+	return len(s.open)
 }
 
 func (s *maintainabilityState) visit(findings *[]ASTFinding, ctx astContext, fn *ast.FuncDecl, name string, n ast.Node) {
@@ -386,8 +396,7 @@ func (s *maintainabilityState) visit(findings *[]ASTFinding, ctx astContext, fn 
 		appendLargeCompositeFinding(findings, ctx, name, lit)
 	}
 	if lit, ok := n.(*ast.FuncLit); ok {
-		s.anonDepth++
-		appendDeepAnonymousFinding(findings, ctx, name, lit, s.anonDepth)
+		appendDeepAnonymousFinding(findings, ctx, name, lit, s.enter(lit))
 	}
 }
 

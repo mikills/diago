@@ -9,6 +9,7 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -93,6 +94,42 @@ func earlierInGroup() {
 }`)
 	if len(findings) != 4 {
 		t.Fatalf("got %d ignored-call-result findings, want 4: %+v", len(findings), findings)
+	}
+}
+
+func TestDeepAnonymousFunction(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want []int
+	}{
+		{"siblings", "f(func() {})\nf(func() {})\nf(func() {})\nf(func() {})", nil},
+		{"two levels", "f(func() {\nf(func() {})\nf(func() {})\n})\nf(func() {})", nil},
+		{"three levels", "f(func() {\nf(func() {\nf(func() {})\n})\n})", []int{5}},
+		{"three levels after siblings", "f(func() {})\nf(func() {\nf(func() {})\nf(func() {\nf(func() {})\nf(func() {})\n})\n})\nf(func() {})", []int{7, 8}},
+		{"same line", "f(func() {}, func() {}, func() {})", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			source := "package sample\nfunc run() {\n" + tt.body + "\n}\n"
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "sample.go", source, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fn := file.Decls[0].(*ast.FuncDecl)
+			var findings []ASTFinding
+			findMaintainabilitySignals(&findings, astContext{fset: fset, path: "sample.go", file: file}, fn, fn.Name.Name)
+			var got []int
+			for _, finding := range findings {
+				if finding.Rule == "deep-anonymous-function" {
+					got = append(got, finding.Line)
+				}
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("lines = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
