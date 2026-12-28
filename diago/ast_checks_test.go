@@ -148,25 +148,93 @@ type record struct {
 	ID string `+"`json:\"kb_id\"`"+`
 }
 
-const a = "real duplicate"
-const b = "real duplicate"
-const c = "real duplicate"
-const d = "real duplicate"
-const e = "real duplicate"
-const f = "real duplicate"
+var a = "real duplicate"
+var b = "real duplicate"
+var c = "real duplicate"
+var d = "real duplicate"
+var e = "real duplicate"
+var f = "real duplicate"
 `)
 		signals := newPackageSignals(goListPackage{})
 		collectLiteralSignals(signals, astContext{fset: token.NewFileSet(), path: "sample.go"}, file)
 
 		for _, literal := range []string{"context", "errors", "log/slog", "github.com/mikills/minnow/kb", `json:"kb_id"`} {
-			if got := len(signals.strings[literal]); got != 0 {
+			if got := len(signals.strings[literal].written); got != 0 {
 				t.Fatalf("literal %q tracked %d times, want 0", literal, got)
 			}
 		}
-		if got := len(signals.strings["real duplicate"]); got != 6 {
+		if got := len(signals.strings["real duplicate"].written); got != 6 {
 			t.Fatalf("real duplicate tracked %d times, want 6", got)
 		}
 	})
+}
+
+func TestRepeatedLiteralFindings(t *testing.T) {
+	const uses = `package sample
+
+func values() []any { return []any{"sample text", "sample text", "sample text", 42, 42, 42} }
+`
+	const constants = `package sample
+
+const (
+	a = "sample text"
+	b = "sample text"
+	c = "sample text"
+	d = 42
+	e = 42
+	f = 42
+)
+`
+	written, generated := astContext{path: "sample.go"}, astContext{path: "sample.gen.go", generated: true}
+	tests := []struct {
+		name     string
+		contexts []astContext
+		sources  []string
+		want     string
+	}{
+		{"hand-written repeats", []astContext{written, written}, []string{uses, uses}, "sample.go"},
+		{"constant declarations do not count", []astContext{written, written}, []string{uses, constants}, ""},
+		{"generated repeats stay on the generated file", []astContext{written, generated}, []string{uses, uses}, "sample.gen.go"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			signals := newPackageSignals(goListPackage{})
+			for i, source := range tt.sources {
+				ctx := tt.contexts[i]
+				ctx.fset = token.NewFileSet()
+				collectLiteralSignals(signals, ctx, parseLiteralTestFile(t, source))
+			}
+			var findings []ASTFinding
+			appendPackageSignalFindings(&findings, goListPackage{}, signals)
+			if tt.want == "" {
+				if len(findings) != 0 {
+					t.Fatalf("findings = %+v, want none", findings)
+				}
+				return
+			}
+			if len(findings) != 2 {
+				t.Fatalf("findings = %+v, want one text and one number", findings)
+			}
+			for _, finding := range findings {
+				if finding.File != tt.want {
+					t.Errorf("finding %+v is not in %s", finding, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestDeadCodeUsedByGeneratedFile(t *testing.T) {
+	signals := newPackageSignals(goListPackage{})
+	written := astContext{fset: token.NewFileSet(), path: "sample.go"}
+	generated := astContext{fset: token.NewFileSet(), path: "sample.gen.go", generated: true}
+	collectDeadCodeSignals(signals, written, parseLiteralTestFile(t, "package sample\n\ntype row struct{}\n\nfunc unused() {}\n"))
+	collectDeadCodeSignals(signals, generated, parseLiteralTestFile(t, "package sample\n\nvar rows []row\n\nfunc unusedToo() {}\n"))
+	var findings []ASTFinding
+	appendDeadCodeFindings(&findings, signals)
+	if len(findings) != 1 || findings[0].Symbol != "unused" {
+		t.Fatalf("findings = %+v, want only unused", findings)
+	}
 }
 
 func parseLiteralTestFile(t *testing.T, source string) *ast.File {

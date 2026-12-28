@@ -10,12 +10,19 @@ import (
 )
 
 type packageSignals struct {
-	strings      map[string][]astLocation
-	numbers      map[string][]astLocation
+	strings      map[string]literalUses
+	numbers      map[string]literalUses
 	declarations map[string]deadDeclaration
 	references   map[string]int
 	exported     int
 	tests        int
+}
+
+// maxLiteralUses is how often a package can repeat a literal without a finding.
+const maxLiteralUses = 5
+
+type literalUses struct {
+	written, generated []astLocation
 }
 
 type deadDeclaration struct {
@@ -25,8 +32,8 @@ type deadDeclaration struct {
 
 func newPackageSignals(pkg goListPackage) *packageSignals {
 	return &packageSignals{
-		strings:      map[string][]astLocation{},
-		numbers:      map[string][]astLocation{},
+		strings:      map[string]literalUses{},
+		numbers:      map[string]literalUses{},
 		declarations: map[string]deadDeclaration{},
 		references:   map[string]int{},
 		tests:        len(pkg.TestGoFiles) + len(pkg.XTestGoFiles),
@@ -48,19 +55,42 @@ func appendPackageSignalFindings(findings *[]ASTFinding, pkg goListPackage, sign
 		msg := fmt.Sprintf("package has %d exported funcs/types and no test files", signals.exported)
 		*findings = append(*findings, astFinding("untested-exported-surface", "high", loc, "", msg))
 	}
-	for lit, locs := range signals.strings {
-		if len(locs) > 5 {
-			msg := fmt.Sprintf("string literal %q appears %d times", lit, len(locs))
-			*findings = append(*findings, astFinding("duplicate-string-literal", "low", locs[0], "", msg))
+	for lit, uses := range signals.strings {
+		if loc, count, ok := uses.repeated(); ok {
+			msg := fmt.Sprintf("string literal %q appears %d times", lit, count)
+			*findings = append(*findings, astFinding("duplicate-string-literal", "low", loc, "", msg))
 		}
 	}
-	for lit, locs := range signals.numbers {
-		if len(locs) > 5 {
-			msg := fmt.Sprintf("numeric literal %s appears %d times", lit, len(locs))
-			*findings = append(*findings, astFinding("magic-number", "low", locs[0], "", msg))
+	for lit, uses := range signals.numbers {
+		if loc, count, ok := uses.repeated(); ok {
+			msg := fmt.Sprintf("numeric literal %s appears %d times", lit, count)
+			*findings = append(*findings, astFinding("magic-number", "low", loc, "", msg))
 		}
 	}
 	appendDeadCodeFindings(findings, signals)
+}
+
+// repeated reports a literal that hand-written files repeat. A literal that is
+// only repeated because of generated files is reported at a generated file, so
+// it stays hidden unless generated files are included.
+func (u literalUses) repeated() (astLocation, int, bool) {
+	switch total := len(u.written) + len(u.generated); {
+	case len(u.written) > maxLiteralUses:
+		return u.written[0], len(u.written), true
+	case total > maxLiteralUses:
+		return u.generated[0], total, true
+	default:
+		return astLocation{}, 0, false
+	}
+}
+
+func (u literalUses) add(ctx astContext, loc astLocation) literalUses {
+	if ctx.generated {
+		u.generated = append(u.generated, loc)
+	} else {
+		u.written = append(u.written, loc)
+	}
+	return u
 }
 
 func collectExportedSurface(signals *packageSignals, file *ast.File) {
@@ -84,10 +114,7 @@ func collectExportedSurface(signals *packageSignals, file *ast.File) {
 }
 
 func collectDeadCodeSignals(signals *packageSignals, ctx astContext, file *ast.File) {
-	if ctx.generated {
-		return
-	}
-	if !ctx.isTest {
+	if !ctx.generated && !ctx.isTest {
 		collectPackageDeclarations(signals, ctx, file)
 	}
 	collectPackageReferences(signals, file)
@@ -189,6 +216,10 @@ func collectLiteralSignals(signals *packageSignals, ctx astContext, file *ast.Fi
 	}
 	ignoredStrings := ignoredStringLiteralPositions(file)
 	ast.Inspect(file, func(n ast.Node) bool {
+		// A constant declaration already names its literal.
+		if decl, ok := n.(*ast.GenDecl); ok && decl.Tok == token.CONST {
+			return false
+		}
 		lit, ok := n.(*ast.BasicLit)
 		if !ok {
 			return true
@@ -198,11 +229,11 @@ func collectLiteralSignals(signals *packageSignals, ctx astContext, file *ast.Fi
 		case token.STRING:
 			value, err := strconv.Unquote(lit.Value)
 			if err == nil && !ignoredStrings[lit.Pos()] && shouldTrackStringLiteral(value) {
-				signals.strings[value] = append(signals.strings[value], loc)
+				signals.strings[value] = signals.strings[value].add(ctx, loc)
 			}
 		case token.INT, token.FLOAT:
 			if !isAllowedNumberLiteral(lit.Value) {
-				signals.numbers[lit.Value] = append(signals.numbers[lit.Value], loc)
+				signals.numbers[lit.Value] = signals.numbers[lit.Value].add(ctx, loc)
 			}
 		}
 		return true
